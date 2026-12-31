@@ -7,16 +7,21 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jescarri/go-joplin/internal/config"
 )
+
+const expiredSessionMessage = "session has expired"
 
 // Client is an HTTP client for the Joplin Server API.
 type Client struct {
 	baseURL    string
 	username   string
 	password   string
+	authMu     sync.Mutex
+	sessionMu  sync.RWMutex
 	sessionID  string
 	httpClient *http.Client
 }
@@ -35,40 +40,86 @@ func NewClient(cfg *config.Config) (*Client, error) {
 	}, nil
 }
 
-// doRequest performs an authenticated HTTP request.
-func (c *Client) doRequest(method, path string, body io.Reader) (*http.Response, error) {
-	url := c.baseURL + path
-	req, err := http.NewRequest(method, url, body)
+// doRequest performs an authenticated HTTP request. If Joplin Server reports
+// that the current session expired, it obtains a replacement session and
+// retries the request once.
+func (c *Client) doRequest(method, path string, body []byte, contentType string) (*http.Response, error) {
+	sessionID := c.currentSessionID()
+	resp, err := c.doRequestWithSession(method, path, body, contentType, sessionID)
 	if err != nil {
 		return nil, err
 	}
 
-	if c.sessionID != "" {
-		req.Header.Set("X-API-AUTH", c.sessionID)
+	expired, err := isExpiredSessionResponse(resp)
+	if err != nil {
+		return nil, err
 	}
+	if !expired {
+		return resp, nil
+	}
+	resp.Body.Close()
+
+	if err := c.renewSession(sessionID); err != nil {
+		return nil, fmt.Errorf("Joplin Server session expired and renewal failed: %w", err)
+	}
+
+	return c.doRequestWithSession(method, path, body, contentType, c.currentSessionID())
+}
+
+// doRequestWithSession performs one HTTP request without retrying.
+func (c *Client) doRequestWithSession(method, path string, body []byte, contentType, sessionID string) (*http.Response, error) {
+	url := c.baseURL + path
+	var reader io.Reader
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		return nil, err
+	}
+
+	if sessionID != "" {
+		req.Header.Set("X-API-AUTH", sessionID)
+	}
+	if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 
 	return c.httpClient.Do(req)
 }
 
-// doRequestOctet performs an authenticated request with octet-stream content type.
-func (c *Client) doRequestOctet(method, path string, body io.Reader) (*http.Response, error) {
-	url := c.baseURL + path
-	req, err := http.NewRequest(method, url, body)
+func (c *Client) currentSessionID() string {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.sessionID
+}
+
+func (c *Client) setSessionID(sessionID string) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	c.sessionID = sessionID
+}
+
+func isExpiredSessionResponse(resp *http.Response) (bool, error) {
+	if resp.StatusCode != http.StatusForbidden {
+		return false, nil
+	}
+
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		resp.Body.Close()
+		return false, err
 	}
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(data))
 
-	if c.sessionID != "" {
-		req.Header.Set("X-API-AUTH", c.sessionID)
+	var payload struct {
+		Error string `json:"error"`
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/octet-stream")
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return false, nil
 	}
-
-	return c.httpClient.Do(req)
+	return strings.Contains(strings.ToLower(payload.Error), expiredSessionMessage), nil
 }
 
 // Get performs an authenticated GET and returns the response body (SyncBackend interface).
@@ -93,7 +144,7 @@ func (c *Client) SyncTarget() int {
 
 // get performs an authenticated GET request and returns the response body.
 func (c *Client) get(path string) ([]byte, error) {
-	resp, err := c.doRequest("GET", path, nil)
+	resp, err := c.doRequest("GET", path, nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +163,7 @@ func (c *Client) get(path string) ([]byte, error) {
 
 // put performs an authenticated PUT request with binary content.
 func (c *Client) put(path string, content []byte) error {
-	resp, err := c.doRequestOctet("PUT", path, bytes.NewReader(content))
+	resp, err := c.doRequest("PUT", path, content, "application/octet-stream")
 	if err != nil {
 		return err
 	}
@@ -127,7 +178,7 @@ func (c *Client) put(path string, content []byte) error {
 
 // delete performs an authenticated DELETE request.
 func (c *Client) delete(path string) error {
-	resp, err := c.doRequest("DELETE", path, nil)
+	resp, err := c.doRequest("DELETE", path, nil, "")
 	if err != nil {
 		return err
 	}
@@ -142,16 +193,16 @@ func (c *Client) delete(path string) error {
 
 // post performs an authenticated POST request with JSON body.
 func (c *Client) post(path string, payload interface{}) ([]byte, error) {
-	var body io.Reader
+	var body []byte
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
-		body = bytes.NewReader(data)
+		body = data
 	}
 
-	resp, err := c.doRequest("POST", path, body)
+	resp, err := c.doRequest("POST", path, body, "application/json")
 	if err != nil {
 		return nil, err
 	}
