@@ -14,8 +14,8 @@ This project is not affiliated with Joplin. **Joplin** is the open-source note-t
 
 ## Blog posts
 
-- [go-joplin: a Joplin Web Clipper server in one Go binary](https://jesus.identitylabs.mx/blog/go-joplin/): what it does and how to set it up.
-- [go-joplin MCP: AI agents in my notes, read-only by default](https://jesus.identitylabs.mx/blog/go-joplin-mcp/): the MCP server, write permissions and semantic search.
+- [go-joplin: a Joplin Web Clipper server in Go](https://jesus.identitylabs.mx/blog/go-joplin/): what it does and how to set it up.
+- [go-joplin: MCP server, write permissions and semantic search](https://jesus.identitylabs.mx/blog/go-joplin-mcp/): the MCP server, write permissions and semantic search.
 
 ## Features
 
